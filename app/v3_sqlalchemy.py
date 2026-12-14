@@ -1,27 +1,16 @@
-from fastapi import FastAPI, Depends
-from sqlalchemy.orm import Session
-from sqlalchemy import select
-
-from . import models
-from .database import SessionLocal
-
-app = FastAPI()
+from fastapi import FastAPI
+from .routers import products, customers
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+app = FastAPI(
+    title="Order Manager API",
+    version="1.0.0"
+)
+
+app.include_router(products.router)
+app.include_router(customers.router)
 
 
-@app.get("/")
+@app.get("/", tags=["General"])
 def root():
-    return {"message": "Hello World"}
-
-
-@app.get("/products")
-def get_products(db: Session = Depends(get_db)):
-    products = db.scalars(select(models.Product)).all()
-    return products
+    return {"message": "Hello to Order Manager"}

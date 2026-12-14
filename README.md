@@ -1,60 +1,95 @@
 # Order Management API
 
-A Python backend learning project that explores REST API development in three stages: in-memory storage, PostgreSQL with raw SQL, and SQLAlchemy ORM. The ORM version is still in progress.
+I started with an in-memory orders API, then added PostgreSQL transactions for orders and stock. In V3 I'm using SQLAlchemy to build the product and customer endpoints. Orders still run in V2.
 
-| Version | Storage | Current functionality |
+| Version | Entry point | What you can try |
 | --- | --- | --- |
-| V1 | Python list | Order CRUD, Pydantic validation |
-| V2 | PostgreSQL / psycopg2 | Order CRUD, multi-product orders, stock updates, transactions and row locking |
-| V3 | PostgreSQL / SQLAlchemy | Product listing, ORM model and session dependency |
+| V1 | `app.v1_in_memory:app` | Order CRUD in a Python list. Data resets on restart. |
+| V2 | `app.v2_raw_sql:app` | Multi-product orders, stock updates, row locks and rollback using psycopg2. |
+| V3 | `app.v3_sqlalchemy:app` | Product and customer CRUD, Pydantic responses, password hashing and customer deactivation. |
 
-## Setup
+**Use separate databases for V2 and V3.** Their customer tables have different columns. The SQL files in `sql/` are for V2 only. No migration is needed to keep using V2.
 
-Python 3.10+ and PostgreSQL are required for the database versions. V1 runs without a database.
+## Local setup
 
-```bash
+Use Python 3.10+ and run commands from the repository root. For Windows PowerShell:
+
+```powershell
 python -m venv .venv
-```
-
-Activate the environment (PowerShell: `.\.venv\Scripts\Activate.ps1`; macOS/Linux: `source .venv/bin/activate`), then:
-
-```bash
+.\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-python -m uvicorn app.v1_in_memory:app --reload
 ```
 
-Open http://127.0.0.1:8000/docs to explore the endpoints. Stop the server before starting another version on the same port.
+On macOS/Linux activate with `source .venv/bin/activate`. Open [Swagger UI](http://127.0.0.1:8000/docs) after starting any version. Stop the server before switching versions on the same port.
 
-### PostgreSQL versions
+For V2 or V3, install PostgreSQL and copy `.env.example` to `.env` **only if you have no existing .env**. Otherwise add the missing variable to your file. Replace CHANGE_ME locally and URL-encode reserved characters in credentials. Keep .env private. Use synthetic data only.
 
-1. Create a **new empty** PostgreSQL database named `fastapi` (or choose another database name). Do not run the schema against an existing database with data.
-2. Execute `sql/schema.sql` in the new database using pgAdmin Query Tool or `psql`. Optionally run `sql/seed.sql` once to add synthetic customers and products.
-3. Copy `.env.example` to `.env` and replace `CHANGE_ME` with your local database password. If the password contains URL-reserved characters, URL-encode it. Never commit `.env`.
-4. Start the raw SQL version or the ORM version:
+## V3 — products and customers
 
-```bash
-python -m uvicorn app.v2_raw_sql:app --reload
-# Or, after stopping V2:
+1. Create a new, empty PostgreSQL database named `fastapi_v3` in pgAdmin or with `createdb fastapi_v3`.
+2. Point `V3_DATABASE_URL` to it. Use a different database name from V2's `DATABASE_URL`.
+3. Run the first command once to create the tables. On later starts, run only the second command.
+
+```powershell
+python -m app.init_v3
 python -m uvicorn app.v3_sqlalchemy:app --reload
 ```
 
-The schema was reconstructed from the original queries and ORM model, not exported from the original database. It adds a date default, cascading deletion of order items, numeric price constraints and foreign-key indexes. These are setup choices for a new database.
+The initializer refuses to overwrite existing Order Manager tables. It does not migrate existing data. Starting V3 does not create or change the schema.
 
-## API example (V2)
+| Resource | GET and POST | GET, PUT, PATCH and DELETE |
+| --- | --- | --- |
+| Products | `/products` | `/products/{id}` |
+| Customers | `/customers` | `/customers/{id}` |
 
-`POST /orders` with a customer and products from the seed data:
+Try `POST /products` in Swagger UI:
+
+```json
+{"product_name": "Mouse", "price": "19.95", "stock": 3}
+```
+
+Prices use Decimal with up to two fractional digits and are returned as strings. Stock cannot be negative. Names are trimmed and cannot be blank.
+
+Customer creation requires a name, email and password of 12–255 characters. Address is optional. Duplicate emails return 409. Responses omit passwords and hashes. PATCH accepts a null address to clear it. DELETE hides a customer from reads, but PUT and PATCH can still update inactive customers and PATCH can reactivate them. Product deletion is permanent.
+
+V3 is for local development. There is no login or access control. Order relationships, stock transactions in the ORM and migrations are still pending.
+
+## V2 — orders with raw SQL
+
+Use `DATABASE_URL` for V2. For a fresh setup, create an empty database named `fastapi`, run `sql/schema.sql` and optionally `sql/seed.sql` once in that database using pgAdmin or psql. Skip these steps for an existing V2 installation. The schema was reconstructed from the queries for local development.
+
+```powershell
+python -m uvicorn app.v2_raw_sql:app --reload
+```
+
+Try `POST /orders` after loading the sample data:
 
 ```json
 {"customer_id": 1, "products": [{"product_id": 1, "quantity": 2}]}
 ```
 
-V1 and V2 support GET, POST, PUT, PATCH and DELETE on orders (collection or individual routes as appropriate). V3 exposes `GET /products` and a root endpoint only. V2 updates stock and orders within the same transaction, using parameterized SQL and `FOR UPDATE` locks. Each request gets its own connection and cursor in this prepared version.
+V2 uses parameterized queries and SELECT FOR UPDATE. Creating an order and deducting stock share a transaction. Each request opens its own connection.
+
+## V1 — in-memory orders
+
+```powershell
+python -m uvicorn app.v1_in_memory:app --reload
+```
+
+No database required. This early version uses random IDs that can collide.
 
 ## Tests
 
-```bash
+```powershell
 python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
 ```
 
-The checked-in tests cover V1 only. V2/V3 still need PostgreSQL integration tests and verification against a running database. No deployment, authentication or production readiness is claimed. V1 uses random IDs and in-memory storage; V2 opens one connection per request rather than using a pool. V3 is a work in progress.
+Without a test URL, only the two V1 tests run. To include the nine V3 integration tests, create a separate PostgreSQL database named `fastapi_v3_test` with permission to create schemas. Set the variable in your shell before running discovery:
+
+```powershell
+$env:V3_TEST_DATABASE_URL = "postgresql://postgres:CHANGE_ME@localhost:5432/fastapi_v3_test"
+python -m unittest discover -s tests -v
+```
+
+Use a local test credential in place of CHANGE_ME. The test database name must end in `_test`. The suite creates a unique schema, rolls back each test and removes that schema at the end. It covers CRUD, validation, duplicate email, hashing and response privacy. V2 has no automated suite yet.
