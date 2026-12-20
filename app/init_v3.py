@@ -1,16 +1,13 @@
-"""Create V3 tables once in a fresh PostgreSQL database."""
-from sqlalchemy import inspect
+"""Compatibility entry point for the original V3 setup command."""
+from pathlib import Path
 
-from . import models
-from .database import Base, engine
+from alembic import command
+from alembic.config import Config
 
 
 def main():
-    with engine.begin() as connection:
-        existing = set(inspect(connection).get_table_names())
-        if existing.intersection({"products", "customers", "orders", "order_items"}):
-            raise RuntimeError("Order Manager tables already exist. Use a fresh V3 database.")
-        Base.metadata.create_all(connection)
+    config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+    command.upgrade(config, "head")
 
 
 if __name__ == "__main__":
