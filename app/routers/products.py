@@ -1,46 +1,59 @@
 from fastapi import APIRouter, HTTPException, Response, Depends
-from sqlalchemy.orm import Session
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
-from .. import models, schemas
-from ..database import  get_db
+
+from .. import database, models, schemas
+from ..exceptions import handle_database_error
+from ..permissions import require_admin
 
 
-router = APIRouter(
-    prefix="/products",
-    tags=["Products"]
-)
+router = APIRouter(prefix="/products",tags=["Products"])
 
 
-@router.get("", response_model=list[schemas.ProductResponse])
-def get_products(db: Session = Depends(get_db)):
-    products = db.scalars(
-        select(models.Products)
-    ).all()
-
-    return products
-
-
-@router.get("/{id}", response_model=schemas.ProductResponse)
-def get_product_id(id: int,db: Session = Depends(get_db)):
-
+def get_active_product(id: int, db: Session):
     product = db.get(models.Products, id)
 
-    if not product:
-        raise HTTPException(
-            status_code=404,
-            detail= "product not found."
-        )
+    if product is None or not product.is_active:
+        raise HTTPException(status_code=404, detail="Product not found.")
 
     return product
 
 
+@router.get("", response_model=list[schemas.ProductResponse])
+def get_products(db: Session = Depends(database.get_db)):
+    try:
+        products = db.scalars(
+            select(models.Products)
+            .where(models.Products.is_active.is_(True))
+            .order_by(models.Products.product_id)
+        ).all()
+
+        return products
+
+    except SQLAlchemyError as error:
+        handle_database_error(db, error)
+
+
+@router.get("/{id}", response_model=schemas.ProductResponse)
+def get_product_id(id: int, db: Session = Depends(database.get_db)):
+    try:
+        return get_active_product(id, db)
+
+    except SQLAlchemyError as error:
+        handle_database_error(db, error)
+
+
 @router.post(
-        "",
-        status_code=201,
-        response_model=schemas.ProductResponse
-        )
-def create_product(product: schemas.ProductItem, db: Session = Depends(get_db)):
+    "",
+    status_code=201,
+    response_model=schemas.ProductResponse
+)
+def create_product(
+    product: schemas.ProductCreate,
+    db: Session = Depends(database.get_db),
+    admin: models.Products = Depends(require_admin)
+):
     try:
         new_product = models.Products(**product.model_dump())
 
@@ -50,55 +63,19 @@ def create_product(product: schemas.ProductItem, db: Session = Depends(get_db)):
 
         return new_product
 
-    except SQLAlchemyError:
-        db.rollback()
-
-        raise HTTPException(
-            status_code=500,
-            detail="Internal database error."
-        )
-
-
-@router.delete("/{id}", status_code=204)
-def delete_product(id: int, db: Session = Depends(get_db)):
-    try:
-        product = db.get(models.Products, id)
-
-        if product is None:
-            raise HTTPException(
-                status_code=404,
-                detail="Product not found."
-            )
-
-        db.delete(product)
-        db.commit()
-
-        return Response(status_code=204)
-
-    except SQLAlchemyError:
-        db.rollback()
-
-        raise HTTPException(
-            status_code=500,
-            detail="Internal database error."
-        )
+    except SQLAlchemyError as error:
+        handle_database_error(db, error)
 
 
 @router.put("/{id}", response_model=schemas.ProductResponse)
 def update_product(
     id: int,
-    new_product: schemas.ProductItem,
-    db: Session = Depends(get_db)
-    ):
-
+    new_product: schemas.ProductCreate,
+    db: Session = Depends(database.get_db),
+    admin: models.Products = Depends(require_admin)
+):
     try:
-        product = db.get(models.Products, id)
-
-        if product is None:
-            raise HTTPException(
-                status_code=404,
-                detail="Product not found."
-            )
+        product = get_active_product(id, db)
 
         product.product_name = new_product.product_name
         product.price = new_product.price
@@ -109,30 +86,19 @@ def update_product(
 
         return product
 
-    except SQLAlchemyError:
-        db.rollback()
-
-        raise HTTPException(
-            status_code=500,
-            detail="Internal database error."
-        )
+    except SQLAlchemyError as error:
+        handle_database_error(db, error)
 
 
 @router.patch("/{id}", response_model=schemas.ProductResponse)
 def patch_product(
     id: int,
     new_product: schemas.ProductUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(database.get_db),
+    admin: models.Products = Depends(require_admin)
 ):
     try:
-        product = db.get(models.Products, id)
-
-        if product is None:
-            raise HTTPException(
-                status_code=404,
-                detail="Product not found."
-            )
-
+        product = get_active_product(id, db)
         updated_data = new_product.model_dump(exclude_unset=True)
 
         if not updated_data:
@@ -142,22 +108,65 @@ def patch_product(
             )
 
         if any(value is None for value in updated_data.values()):
-            raise HTTPException(
-                status_code=422,
-                detail="Fields cannot be null."
-            )
+            raise HTTPException(status_code=422, detail="Fields cannot be null.")
+
 
         for key, value in updated_data.items():
             setattr(product, key, value)
 
         db.commit()
+        db.refresh(product)
 
         return product
 
-    except SQLAlchemyError:
-        db.rollback()
+    except SQLAlchemyError as error:
+        handle_database_error(db, error)
 
-        raise HTTPException(
-            status_code=500,
-            detail="Internal database error."
-        )
+
+@router.delete("/{id}", status_code=204)
+def delete_product(
+    id: int,
+    db: Session = Depends(database.get_db),
+    admin: models.Products = Depends(require_admin)
+):
+    try:
+        product = db.get(models.Products, id)
+
+        if product is None:
+            raise HTTPException(status_code=404, detail="Product not found.")
+
+
+        if not product.is_active:
+            return Response(status_code=204)
+
+        product.is_active = False
+        db.commit()
+
+        return Response(status_code=204)
+
+    except SQLAlchemyError as error:
+        handle_database_error(db, error)
+
+
+@router.patch("/{id}/activate", response_model=schemas.ProductResponse)
+def activate_product(
+    id: int,
+    db: Session = Depends(database.get_db),
+    admin: models.Customers = Depends(require_admin)
+):
+    try:
+        product = db.get(models.Products, id)
+
+        if product is None:
+            raise HTTPException(status_code=404, detail="Product not found.")
+
+        if not product.is_active:
+            product.is_active = True
+
+            db.commit()
+            db.refresh(product)
+
+        return product
+
+    except SQLAlchemyError as error:
+         handle_database_error(db, error)

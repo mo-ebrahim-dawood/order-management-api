@@ -20,7 +20,7 @@ class V3Tests(unittest.TestCase):
         target = make_url(url)
         if target.get_backend_name() != "postgresql" or not (target.database or "").endswith("_test"):
             raise ValueError("Use a PostgreSQL test database ending in _test")
-        with patch.dict(os.environ, V3_DATABASE_URL=url):
+        with patch.dict(os.environ, V3_DATABASE_URL=url, SECRET_KEY=secrets.token_hex(32)):
             from app.database import Base, get_db
             from app.v3_sqlalchemy import app
 
@@ -59,77 +59,159 @@ class V3Tests(unittest.TestCase):
         self.addCleanup(client.close)
         return client
 
-    def create(self, path, data):
-        response = self.client.post(path, json=data)
-        self.assertEqual(response.status_code, 201)
-        return response.json()
+    def request(self, method, path, status, headers=None, **kwargs):
+        response = self.client.request(method, path, headers=headers, **kwargs)
+        self.assertEqual(response.status_code, status, f"{method} {path}: {response.status_code}")
+        if status == 204:
+            self.assertEqual(response.content, b"")
+        elif status < 300:
+            self.assertNotIn("password_hash", response.text)
+            return response.json()
 
-    def test_product_lifecycle(self):
-        item = self.create("/products", self.product)
-        url = f"/products/{item['product_id']}"
-        self.assertEqual(item["price"], "19.95")
-        self.assertEqual(self.client.get("/products").json(), [item])
-        self.assertEqual(self.client.get(url).json(), item)
-        updated = dict(self.product, stock=5)
-        self.assertEqual(self.client.put(url, json=updated).json()["stock"], 5)
-        self.assertEqual(self.client.patch(url, json={"stock": 0}).json()["stock"], 0)
-        self.assertEqual(self.client.delete(url).status_code, 204)
-        self.assertEqual(self.client.get(url).status_code, 404)
+    def register(self, **changes):
+        return self.request("POST", "/customers", 201, json=self.customer | changes)
 
-    def test_product_route(self):
+    def login(self, email="demo@example.com", status=200, password=None):
+        result = self.request("POST", "/login", status, data={
+            "username": email, "password": password or self.customer["password"]
+        })
+        if status == 200:
+            self.assertEqual(result["token_type"], "bearer")
+            return {"Authorization": "Bearer " + result["access_token"]}
+
+    def admin(self):
+        from app.models import Customers
+        row = self.register(email="admin@example.com")
+        self.db.get(Customers, row["customer_id"]).is_admin = True
+        self.db.commit()
+        return self.login("admin@example.com")
+
+    def test_routes(self):
+        self.request("GET", "/", 200)
         paths = self.app.openapi()["paths"]
-        self.assertIn("post", paths["/products"])
         self.assertNotIn("/products/products", paths)
+        self.assertIn("post", paths["/products"])
+        self.assertIn("/customers/me", paths)
 
-    def test_invalid_products(self):
-        for change in [{"price": "1.234"}, {"price": 0}, {"price": "100000000.00"},
-                       {"stock": -1}, {"product_name": "  "}]:
-            with self.subTest(change=change):
-                result = self.client.post("/products", json=self.product | change)
-                self.assertEqual(result.status_code, 422)
-
-    def test_product_patch(self):
-        item = self.create("/products", self.product)
-        url = f"/products/{item['product_id']}"
-        for data, code in [({}, 400), ({"stock": None}, 422), ({"price": "-1"}, 422)]:
-            self.assertEqual(self.client.patch(url, json=data).status_code, code)
-        self.assertEqual(self.client.get(url).json(), item)
-
-    def test_customer_password(self):
+    def test_password_and_duplicate_email(self):
         from app.models import Customers
         from app.security import verify_password
-
-        item = self.create("/customers", self.customer)
+        item = self.register(email="Demo@Example.com")
+        self.assertEqual(item["email"], "demo@example.com")
         self.assertNotIn("password", item)
-        self.assertNotIn("password_hash", item)
         hashed = self.db.scalar(select(Customers.password_hash))
         self.assertTrue(verify_password(self.customer["password"], hashed))
         self.assertFalse(verify_password("wrong", hashed))
+        self.request("POST", "/customers", 409, json=self.customer)
+        self.assertEqual(len(self.db.scalars(select(Customers)).all()), 1)
 
-    def test_customer_lifecycle(self):
-        item = self.create("/customers", self.customer)
-        url = f"/customers/{item['customer_id']}"
-        self.assertEqual(self.client.get(url).json(), item)
-        self.assertEqual(self.client.get("/customers").json(), [item])
-        data = {"customer_name": "Test", "email": "test@example.com", "address": "Giza"}
-        self.assertEqual(self.client.put(url, json=data).json()["customer_name"], "Test")
-        self.assertIsNone(self.client.patch(url, json={"address": None}).json()["address"])
-        self.assertEqual(self.client.delete(url).status_code, 204)
-        self.assertEqual(self.client.get(url).status_code, 404)
-        self.assertEqual(self.client.get("/customers").json(), [])
+    def test_registration_validation(self):
+        for change in ({"password": "short"}, {"email": "bad"}, {"customer_name": " "},
+                       {"address": " "}, {"is_admin": True}, {"is_active": False}):
+            with self.subTest(fields=list(change)):
+                self.request("POST", "/customers", 422, json=self.customer | change)
 
-    def test_duplicate_email(self):
-        self.create("/customers", self.customer)
-        self.assertEqual(self.client.post("/customers", json=self.customer).status_code, 409)
-        self.assertEqual(len(self.client.get("/customers").json()), 1)
+    def test_login_and_profile(self):
+        item = self.register()
+        self.login(status=401, password="wrong")
+        self.login("unknown@example.com", 401)
+        headers = self.login(" DEMO@example.com ")
+        self.assertEqual(self.request("GET", "/customers/me", 200, headers), item)
 
-    def test_customer_patch(self):
-        item = self.create("/customers", self.customer)
-        url = f"/customers/{item['customer_id']}"
-        for data, code in [({}, 400), ({"email": None}, 422), ({"customer_name": " "}, 422)]:
-            self.assertEqual(self.client.patch(url, json=data).status_code, code)
+    def test_token_validation(self):
+        import jwt
+        from app import config
+        from time import time
+        subject = str(self.register()["customer_id"])
+        valid = {"sub": subject, "exp": int(time()) + 300}
+        self.request("GET", "/customers/me", 401)
+        for claims in ({"sub": subject}, {"exp": valid["exp"]}, valid | {"exp": 1},
+                       valid | {"sub": "0"}, valid | {"sub": "unknown"}):
+            token = jwt.encode(claims, config.SECRET_KEY, algorithm=config.ALGORITHM)
+            self.request("GET", "/customers/me", 401, {"Authorization": "Bearer " + token})
 
-    def test_invalid_customers(self):
-        for change in [{"email": "invalid"}, {"password": "short"}, {"customer_name": " "}]:
-            result = self.client.post("/customers", json=self.customer | change)
-            self.assertEqual(result.status_code, 422)
+    def test_permissions(self):
+        self.register()
+        user = self.login()
+        profile = {"customer_name": "Test", "address": None}
+        for method, path, data in [
+            ("GET", "/customers", None), ("GET", "/customers/1", None),
+            ("PUT", "/customers/1", profile), ("PATCH", "/customers/1", profile),
+            ("DELETE", "/customers/1", None), ("PATCH", "/customers/1/activate", None),
+            ("POST", "/products", self.product), ("PUT", "/products/1", self.product),
+            ("PATCH", "/products/1", self.product), ("DELETE", "/products/1", None),
+            ("PATCH", "/products/1/activate", None)
+        ]:
+            with self.subTest(method=method, path=path):
+                self.request(method, path, 401, json=data)
+                self.request(method, path, 403, user, json=data)
+
+    def test_profile_updates(self):
+        item = self.register()
+        for path, headers in [("/customers/me", self.login()),
+                              (f"/customers/{item['customer_id']}", self.admin())]:
+            self.request("PUT", path, 422, headers, json={"customer_name": "Amy"})
+            self.request("PUT", path, 200, headers, json={"customer_name": "Amy", "address": "Giza"})
+            row = self.request("PATCH", path, 200, headers, json={"customer_name": "Jo"})
+            self.assertEqual(row["address"], "Giza")
+            row = self.request("PATCH", path, 200, headers, json={"address": None})
+            self.assertIsNone(row["address"])
+            self.request("PATCH", path, 400, headers, json={})
+            for change in ({"customer_name": None}, {"is_admin": True}, {"is_active": True},
+                           {"email": "other@example.com"}):
+                self.request("PATCH", path, 422, headers, json=change)
+
+    def test_customer_deactivation(self):
+        item = self.register()
+        path = f"/customers/{item['customer_id']}"
+        user, admin = self.login(), self.admin()
+        me = "/customers/me"
+        admin_id = self.request("GET", me, 200, admin)["customer_id"]
+        self.request("DELETE", me, 403, admin)
+        self.request("DELETE", f"/customers/{admin_id}", 403, admin)
+        self.request("DELETE", me, 204, user)
+        self.request("GET", me, 401, user)
+        self.login(status=401)
+        self.request("GET", path, 404, admin)
+        self.assertEqual(len(self.request("GET", "/customers", 200, admin)), 1)
+        self.request("PATCH", path + "/activate", 200, admin)
+        self.assertEqual(self.request("GET", path, 200, admin), item)
+        self.request("DELETE", path, 204, admin)
+        self.request("DELETE", path, 204, admin)
+
+    def test_product_lifecycle(self):
+        admin = self.admin()
+        item = self.request("POST", "/products", 201, admin, json=self.product)
+        path = f"/products/{item['product_id']}"
+        self.assertEqual(item["price"], "19.95")
+        self.assertEqual(self.request("GET", "/products", 200), [item])
+        self.assertEqual(self.request("GET", path, 200), item)
+        updated = self.request("PUT", path, 200, admin, json=self.product | {"stock": 5})
+        self.assertEqual(updated["stock"], 5)
+        changed = self.request("PATCH", path, 200, admin, json={"stock": 0})
+        self.assertEqual(changed["stock"], 0)
+        self.request("DELETE", path, 204, admin)
+        self.request("DELETE", path, 204, admin)
+        self.request("GET", path, 404)
+        self.assertEqual(self.request("GET", "/products", 200), [])
+        self.request("PATCH", path + "/activate", 200, admin)
+        self.assertEqual(self.request("GET", path, 200), changed)
+
+    def test_product_validation(self):
+        admin = self.admin()
+        for change in ({"price": "1.234"}, {"price": 0}, {"price": "100000000.00"},
+                       {"stock": -1}, {"product_name": " "}, {"is_active": False}):
+            self.request("POST", "/products", 422, admin, json=self.product | change)
+        item = self.request("POST", "/products", 201, admin, json=self.product)
+        path = f"/products/{item['product_id']}"
+        self.request("PATCH", path, 400, admin, json={})
+        for change in ({"stock": None}, {"price": None}, {"stock": -1}, {"product_name": " "}):
+            self.request("PATCH", path, 422, admin, json=change)
+        self.assertEqual(self.request("GET", path, 200), item)
+
+    def test_missing_records(self):
+        admin = self.admin()
+        for path in ("/products/99999", "/customers/99999"):
+            self.request("GET", path, 404, admin)
+            self.request("DELETE", path, 404, admin)
+            self.request("PATCH", path + "/activate", 404, admin)
